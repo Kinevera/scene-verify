@@ -313,7 +313,20 @@ def _world_orientation_inverse(prim: Any) -> np.ndarray | None:
 def _assemble_visual_collision(
     stage: Any, object_prim_path: str, *, frame: str = "world"
 ) -> tuple[trimesh.Trimesh | None, trimesh.Trimesh | None, bool]:
-    """Build (visual, collision, needs_sampling) from an object's mesh prims.
+    """Build (visual, collision, needs_sampling), each side concatenated into one mesh.
+
+    See :func:`_assemble_visual_collision_parts` for what each part is.
+    """
+    visual_parts, collision_parts, needs_sampling = _assemble_visual_collision_parts(
+        stage, object_prim_path, frame=frame
+    )
+    return _concat(visual_parts), _concat(collision_parts), needs_sampling
+
+
+def _assemble_visual_collision_parts(
+    stage: Any, object_prim_path: str, *, frame: str = "world"
+) -> tuple[list[trimesh.Trimesh], list[trimesh.Trimesh], bool]:
+    """Build (visual parts, collision parts, needs_sampling) from an object's mesh prims.
 
     A dedicated collision prim contributes directly. A renderable mesh contributes its
     geometry to the visual and, when it carries ``CollisionAPI``, its approximation-derived
@@ -335,7 +348,7 @@ def _assemble_visual_collision(
 
     root = stage.GetPrimAtPath(object_prim_path)
     if not root or not root.IsValid():
-        return None, None, False
+        return [], [], False
 
     # The canonicalising inverse-rotation is taken from the first mesh prim and reused for all
     # parts, so every mesh is de-rotated consistently and relative offsets (and scale) are kept.
@@ -366,7 +379,7 @@ def _assemble_visual_collision(
             collision_parts.append(proxy)
             needs_sampling = needs_sampling or proxy_synth
 
-    return _concat(visual_parts), _concat(collision_parts), needs_sampling
+    return visual_parts, collision_parts, needs_sampling
 
 
 def object_mesh_divergence(
@@ -449,12 +462,21 @@ def pairwise_collision_penetration_depth_m(
     usable collision geometry, or sampling/closest-point failed — so the decision layer falls
     back to the coarse AABB-volume floor rather than treating an un-assessed pair as clear.
     """
-    _, collision_a, _ = _assemble_visual_collision(stage, object_prim_path_a)
-    _, collision_b, _ = _assemble_visual_collision(stage, object_prim_path_b)
-    if _degenerate(collision_a) or _degenerate(collision_b):
+    _, parts_a, _ = _assemble_visual_collision_parts(stage, object_prim_path_a)
+    _, parts_b, _ = _assemble_visual_collision_parts(stage, object_prim_path_b)
+    parts_a = [part for part in parts_a if not _degenerate(part)]
+    parts_b = [part for part in parts_b if not _degenerate(part)]
+    if not parts_a or not parts_b:
         return None
+    # Each collision prim is its own collider in PhysX, so the depth is measured part against
+    # part. Concatenating an object's parts into one mesh is not one closed body: its inside
+    # test then counted the space under a table top, or inside a chair frame, as solid.
     try:
-        return mesh_pair_penetration_depth_m(collision_a, collision_b, n_samples=n_samples)
+        return max(
+            mesh_pair_penetration_depth_m(part_a, part_b, n_samples=n_samples)
+            for part_a in parts_a
+            for part_b in parts_b
+        )
     except Exception:
         return None  # un-assessable (degenerate sampling) => AABB-volume fallback, not 0.0
 
@@ -587,9 +609,38 @@ def _signed_distance_inside_positive(mesh: trimesh.Trimesh, points: np.ndarray) 
     across both pythons.
     """
     closest, distance, triangle_id = _closest_point_bounded(mesh, points)
+    if _is_small_convex(mesh):
+        # The nearest face's normal decides the sign wrongly when the closest point is on an
+        # edge: a point level with a face's plane but beside the body is perpendicular to that
+        # face's normal and read as inside. For a convex body, a point is inside exactly when
+        # it is behind every face's plane.
+        inside = _behind_every_plane(mesh, points)
+        return np.where(inside, distance, -distance)
     normals = mesh.face_normals[triangle_id]
     outward = np.einsum("ij,ij->i", points - closest, normals) > 0.0
     return np.where(outward, -distance, distance)
+
+
+#: Largest face count for which the convex inside test runs; collision hulls are far smaller.
+_CONVEX_TEST_MAX_FACES = 4096
+
+#: A point within this distance outside a face's plane still counts as behind it (metres).
+_PLANE_TOLERANCE_M = 1e-9
+
+
+def _is_small_convex(mesh: trimesh.Trimesh) -> bool:
+    return len(mesh.faces) <= _CONVEX_TEST_MAX_FACES and bool(mesh.is_convex)
+
+
+def _behind_every_plane(mesh: trimesh.Trimesh, points: np.ndarray) -> np.ndarray:
+    normals = np.asarray(mesh.face_normals)
+    offsets = np.einsum("ij,ij->i", normals, np.asarray(mesh.triangles)[:, 0, :])
+    inside = np.empty(len(points), dtype=bool)
+    for start in range(0, len(points), _CLOSEST_POINT_QUERY_CHUNK):
+        chunk = points[start : start + _CLOSEST_POINT_QUERY_CHUNK]
+        heights = chunk @ normals.T - offsets
+        inside[start : start + len(chunk)] = np.all(heights <= _PLANE_TOLERANCE_M, axis=1)
+    return inside
 
 
 def directional_mesh_divergence(

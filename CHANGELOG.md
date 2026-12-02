@@ -5,7 +5,21 @@ The release notes for each version. Both distributions, `scene-verify-contract` 
 release copies the version's entry. A contract change (the verdict shape or the validator's
 rules) has a line here and a record in `docs/adr/` (`AGENTS.md`, binding rule 2).
 
-## 0.4.1 (unreleased)
+## 0.4.2 (unreleased)
+
+- **Engine:** `interpenetration` measures penetration depth part against part. Each collision
+  prim is its own collider in PhysX. Before this change, an object's parts were concatenated
+  into one mesh, which is not one closed body, and its inside test counted empty space as
+  solid: a chair tucked under a table read 0.9 m deep inside it.
+- **Engine:** the signed distance behind `interpenetration` and `visual_collision_agreement`
+  decides inside or outside a convex mesh of at most 4,096 faces by testing the point against
+  every face's plane. The nearest face's normal had read a point level with a face's plane, but
+  beside the body, as inside: two side-by-side rails 1 cm apart read 14 cm deep.
+- Both changes were found on SceneForge's `friend-room-stray` scene of 2026-12-02. Its six
+  failing pairs of movable objects, deepest 0.91 m, measure under the 3 mm threshold with both
+  fixes. No contract change; the engine pins `scene-verify-contract==0.4.2`.
+
+## 0.4.1
 
 - **Licence:** both distributions are released under the Apache License 2.0. Each package
   carries the licence text and declares `license = "Apache-2.0"` (SPDX); the repository root
