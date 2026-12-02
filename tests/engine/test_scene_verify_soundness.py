@@ -725,3 +725,56 @@ def test_a_part_that_pierces_another_objects_part_still_fails(real_pxr):
     _author_part(stage, "/World/Post/shaft", extents=(0.05, 0.05, 1.0), translate=(0.0, 0.0, 0.5))
     depth = geom.pairwise_collision_penetration_depth_m(stage, "/World/Table", "/World/Post")
     assert depth is not None and depth > 0.015
+
+
+def _author_sceneforge_object(stage, root, boxes):
+    """SceneForge's exporter layout: a renderable visual, and one guide-purpose collider prim
+    per glTF mesh under ``Collider/Hull_NNNN`` with approximation ``convexHull``. ``boxes`` is a
+    list of hull prims, each a list of (extents, translate) boxes baked into that prim's mesh."""
+    from pxr import Gf, UsdGeom, UsdPhysics
+
+    for index, parts in enumerate(boxes):
+        meshes = []
+        for extents, translate in parts:
+            box = trimesh.creation.box(extents)
+            box.apply_translation(translate)
+            meshes.append(box)
+        baked = trimesh.util.concatenate(meshes)
+        prim = UsdGeom.Mesh.Define(stage, f"{root}/Collider/Hull_{index:04d}")
+        prim.CreatePointsAttr([Gf.Vec3f(*map(float, v)) for v in baked.vertices])
+        prim.CreateFaceVertexCountsAttr([3] * len(baked.faces))
+        prim.CreateFaceVertexIndicesAttr([int(i) for i in baked.faces.flatten()])
+        UsdGeom.Imageable(prim).CreatePurposeAttr(UsdGeom.Tokens.guide)
+        UsdPhysics.CollisionAPI.Apply(prim.GetPrim())
+        UsdPhysics.MeshCollisionAPI.Apply(prim.GetPrim()).CreateApproximationAttr("convexHull")
+
+
+def test_a_stool_under_a_table_in_sceneforge_collider_layout(real_pxr):
+    """PhysX collides each convexHull prim as the hull of its mesh, so a prim that bakes the
+    four legs together is one slab-shaped hull spanning them. The stool's legs stand inside
+    that hull; its seat, above the legs' top and under the table top, touches neither."""
+    from pxr import Usd
+
+    stage = Usd.Stage.CreateInMemory()
+    legs = [
+        ((0.04, 0.04, 0.70), (x, y, 0.35))
+        for x, y in [(-0.45, -0.25), (0.45, -0.25), (0.45, 0.25), (-0.45, 0.25)]
+    ]
+    top = [((1.00, 0.60, 0.04), (0.0, 0.0, 0.72))]
+    _author_sceneforge_object(stage, "/World/Objects/Table", [legs, top])
+    seat = [((0.30, 0.30, 0.03), (0.0, 0.0, 0.40))]
+    _author_sceneforge_object(stage, "/World/Objects/Stool", [seat])
+    parts_table = geom._assemble_visual_collision_parts(stage, "/World/Objects/Table")[1]
+    assert all(part.is_convex for part in parts_table)  # each prim collides as its hull
+    depth = geom.pairwise_collision_penetration_depth_m(
+        stage, "/World/Objects/Table", "/World/Objects/Stool"
+    )
+    # The seat sits inside the legs' hull (PhysX would push it out): that is a real clash.
+    assert depth is not None and depth > 0.1
+    _author_sceneforge_object(
+        stage, "/World/Objects/Shelf", [[((0.30, 0.30, 0.03), (0.0, 0.0, 0.80))]]
+    )
+    clear = geom.pairwise_collision_penetration_depth_m(
+        stage, "/World/Objects/Stool", "/World/Objects/Shelf"
+    )
+    assert clear == pytest.approx(0.0, abs=1e-9)

@@ -370,7 +370,10 @@ def _assemble_visual_collision_parts(
             if to_local is not None:
                 tm.apply_transform(to_local)  # remove world orientation (scale preserved)
         if _is_dedicated_collision_prim(prim):
-            collision_parts.append(tm)
+            # PhysX collides the prim's approximation of its mesh (a convexHull prim baking
+            # several pieces collides as one hull), so measure that, not the raw mesh.
+            proxy, _ = _collision_proxy(tm, _read_mesh_approximation(prim))
+            collision_parts.append(proxy)
             needs_sampling = True  # authored collider: interior divergence invisible to AABBs
             continue
         visual_parts.append(tm)
@@ -442,6 +445,18 @@ def mesh_pair_penetration_depth_m(
         return 0.0  # AABBs disjoint => no contact at all
     a_points = _sample_surface(mesh_a, n_samples)
     b_points = _sample_surface(mesh_b, n_samples)
+    return _sampled_penetration_depth_m(mesh_a, a_points, mesh_b, b_points)
+
+
+def _sampled_penetration_depth_m(
+    mesh_a: trimesh.Trimesh,
+    a_points: np.ndarray,
+    mesh_b: trimesh.Trimesh,
+    b_points: np.ndarray,
+) -> float:
+    """:func:`mesh_pair_penetration_depth_m` on surface samples already taken."""
+    if np.any(mesh_a.bounds[0] > mesh_b.bounds[1]) or np.any(mesh_b.bounds[0] > mesh_a.bounds[1]):
+        return 0.0  # AABBs disjoint => no contact at all
     a_into_b = np.clip(_signed_distance_inside_positive(mesh_b, a_points), 0.0, None)
     b_into_a = np.clip(_signed_distance_inside_positive(mesh_a, b_points), 0.0, None)
     return float(max(np.max(a_into_b), np.max(b_into_a)))
@@ -472,10 +487,13 @@ def pairwise_collision_penetration_depth_m(
     # part. Concatenating an object's parts into one mesh is not one closed body: its inside
     # test then counted the space under a table top, or inside a chair frame, as solid.
     try:
+        # Each part is sampled once, not once per pair it meets.
+        samples_a = [_sample_surface(part, n_samples) for part in parts_a]
+        samples_b = [_sample_surface(part, n_samples) for part in parts_b]
         return max(
-            mesh_pair_penetration_depth_m(part_a, part_b, n_samples=n_samples)
-            for part_a in parts_a
-            for part_b in parts_b
+            _sampled_penetration_depth_m(part_a, points_a, part_b, points_b)
+            for part_a, points_a in zip(parts_a, samples_a, strict=True)
+            for part_b, points_b in zip(parts_b, samples_b, strict=True)
         )
     except Exception:
         return None  # un-assessable (degenerate sampling) => AABB-volume fallback, not 0.0
@@ -603,10 +621,10 @@ def _signed_distance_inside_positive(mesh: trimesh.Trimesh, points: np.ndarray) 
 
     ``trimesh.proximity.signed_distance`` relies on a ray engine (rtree) that is absent
     in both the project venv and the Isaac python. We instead find the exact closest point
-    (:func:`_closest_point_bounded`, bounded memory) and decide the sign from the nearest face
-    normal: a point on the outward side of its closest surface triangle is outside (negative).
-    Robust for the convex collision hulls and box-like meshes this check targets; portable
-    across both pythons.
+    (:func:`_closest_point_bounded`, bounded memory). For a convex mesh of at most
+    ``_CONVEX_TEST_MAX_FACES`` faces the sign is exact: inside when behind every face's plane.
+    Otherwise it comes from the nearest face normal: a point on the outward side of its closest
+    surface triangle is outside (negative). Portable across both pythons.
     """
     closest, distance, triangle_id = _closest_point_bounded(mesh, points)
     if _is_small_convex(mesh):
