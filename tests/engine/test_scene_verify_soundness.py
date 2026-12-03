@@ -9,6 +9,7 @@ separately in RoboEval's tests/benchmarks/test_scene_verify_packingbench.py.
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 import trimesh
 
@@ -656,3 +657,124 @@ def test_interpenetration_gate_falls_back_to_aabb_when_depth_absent(cfg):
     gate = report.gate("interpenetration")
     assert gate.status == "fail"
     assert gate.detail["offenders"][0]["basis"] == "aabb_volume_fallback"
+
+
+# ---------------------------------------------------------------------------
+# Multi-part objects and coplanar faces (SceneForge's friend-room false positives, 2026-12-02)
+# ---------------------------------------------------------------------------
+
+
+def test_a_point_level_with_a_face_but_beside_the_body_is_outside():
+    """Two side-by-side rails share their bottom plane. A sample on rail A's bottom face lies in
+    the plane of rail B's bottom face but 1 cm beside B; its closest triangle on B can be that
+    bottom face, whose normal is perpendicular to the offset, and the sign test read it as
+    inside. It is outside, so the pair does not interpenetrate."""
+    a = trimesh.creation.box([0.30, 0.03, 0.03])
+    b = trimesh.creation.box([0.30, 0.03, 0.03])
+    b.apply_translation([0.0, 0.04, 0.0])  # 1 cm gap along y, same bottom plane
+    assert geom.mesh_pair_penetration_depth_m(a, b, n_samples=4000) == pytest.approx(0.0, abs=1e-9)
+    beside = np.array([[0.10, 0.04 + 0.025, -0.015]])  # in B's bottom plane, 1 cm beside B
+    assert geom._signed_distance_inside_positive(b, beside)[0] < 0.0
+
+
+def _author_part(stage, path, *, extents, translate, collision=True):
+    from pxr import UsdPhysics
+
+    prim = _author_box_mesh_wound(stage, path, extents=extents, translate=translate)
+    if collision:
+        UsdPhysics.CollisionAPI.Apply(prim)
+        UsdPhysics.MeshCollisionAPI.Apply(prim).CreateApproximationAttr("convexHull")
+    return prim
+
+
+def _author_table_and_tucked_stool(stage):
+    """A table (a top on four legs) with a stool (a seat on four legs) under its top. No part of
+    the stool touches any part of the table."""
+    for i, (x, y) in enumerate([(-0.45, -0.25), (0.45, -0.25), (0.45, 0.25), (-0.45, 0.25)]):
+        _author_part(
+            stage, f"/World/Table/leg{i}", extents=(0.04, 0.04, 0.70), translate=(x, y, 0.35)
+        )
+    _author_part(stage, "/World/Table/top", extents=(1.00, 0.60, 0.04), translate=(0.0, 0.0, 0.72))
+    for i, (x, y) in enumerate([(-0.12, -0.12), (0.12, -0.12), (0.12, 0.12), (-0.12, 0.12)]):
+        _author_part(
+            stage, f"/World/Stool/leg{i}", extents=(0.03, 0.03, 0.42), translate=(x, y, 0.21)
+        )
+    _author_part(
+        stage, "/World/Stool/seat", extents=(0.30, 0.30, 0.03), translate=(0.0, 0.0, 0.435)
+    )
+
+
+def test_a_stool_tucked_under_a_table_does_not_interpenetrate(real_pxr):
+    """Each part collides as its own convex hull in PhysX, so the depth is measured part
+    against part. Gluing an object's parts into one mesh made the stool's interior look like
+    the inside of the table."""
+    from pxr import Usd
+
+    stage = Usd.Stage.CreateInMemory()
+    _author_table_and_tucked_stool(stage)
+    depth = geom.pairwise_collision_penetration_depth_m(stage, "/World/Table", "/World/Stool")
+    assert depth == pytest.approx(0.0, abs=1e-9)
+
+
+def test_a_part_that_pierces_another_objects_part_still_fails(real_pxr):
+    from pxr import Usd
+
+    stage = Usd.Stage.CreateInMemory()
+    _author_table_and_tucked_stool(stage)
+    # A post rising through the table top.
+    _author_part(stage, "/World/Post/shaft", extents=(0.05, 0.05, 1.0), translate=(0.0, 0.0, 0.5))
+    depth = geom.pairwise_collision_penetration_depth_m(stage, "/World/Table", "/World/Post")
+    assert depth is not None and depth > 0.015
+
+
+def _author_sceneforge_object(stage, root, boxes):
+    """SceneForge's exporter layout: a renderable visual, and one guide-purpose collider prim
+    per glTF mesh under ``Collider/Hull_NNNN`` with approximation ``convexHull``. ``boxes`` is a
+    list of hull prims, each a list of (extents, translate) boxes baked into that prim's mesh."""
+    from pxr import Gf, UsdGeom, UsdPhysics
+
+    for index, parts in enumerate(boxes):
+        meshes = []
+        for extents, translate in parts:
+            box = trimesh.creation.box(extents)
+            box.apply_translation(translate)
+            meshes.append(box)
+        baked = trimesh.util.concatenate(meshes)
+        prim = UsdGeom.Mesh.Define(stage, f"{root}/Collider/Hull_{index:04d}")
+        prim.CreatePointsAttr([Gf.Vec3f(*map(float, v)) for v in baked.vertices])
+        prim.CreateFaceVertexCountsAttr([3] * len(baked.faces))
+        prim.CreateFaceVertexIndicesAttr([int(i) for i in baked.faces.flatten()])
+        UsdGeom.Imageable(prim).CreatePurposeAttr(UsdGeom.Tokens.guide)
+        UsdPhysics.CollisionAPI.Apply(prim.GetPrim())
+        UsdPhysics.MeshCollisionAPI.Apply(prim.GetPrim()).CreateApproximationAttr("convexHull")
+
+
+def test_a_stool_under_a_table_in_sceneforge_collider_layout(real_pxr):
+    """PhysX collides each convexHull prim as the hull of its mesh, so a prim that bakes the
+    four legs together is one slab-shaped hull spanning them. The stool's legs stand inside
+    that hull; its seat, above the legs' top and under the table top, touches neither."""
+    from pxr import Usd
+
+    stage = Usd.Stage.CreateInMemory()
+    legs = [
+        ((0.04, 0.04, 0.70), (x, y, 0.35))
+        for x, y in [(-0.45, -0.25), (0.45, -0.25), (0.45, 0.25), (-0.45, 0.25)]
+    ]
+    top = [((1.00, 0.60, 0.04), (0.0, 0.0, 0.72))]
+    _author_sceneforge_object(stage, "/World/Objects/Table", [legs, top])
+    seat = [((0.30, 0.30, 0.03), (0.0, 0.0, 0.40))]
+    _author_sceneforge_object(stage, "/World/Objects/Stool", [seat])
+    parts_table = geom._assemble_visual_collision_parts(stage, "/World/Objects/Table")[1]
+    assert all(part.is_convex for part in parts_table)  # each prim collides as its hull
+    depth = geom.pairwise_collision_penetration_depth_m(
+        stage, "/World/Objects/Table", "/World/Objects/Stool"
+    )
+    # The seat sits inside the legs' hull (PhysX would push it out): that is a real clash.
+    assert depth is not None and depth > 0.1
+    _author_sceneforge_object(
+        stage, "/World/Objects/Shelf", [[((0.30, 0.30, 0.03), (0.0, 0.0, 0.80))]]
+    )
+    clear = geom.pairwise_collision_penetration_depth_m(
+        stage, "/World/Objects/Stool", "/World/Objects/Shelf"
+    )
+    assert clear == pytest.approx(0.0, abs=1e-9)
