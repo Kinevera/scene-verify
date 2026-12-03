@@ -5,7 +5,7 @@ The release notes for each version. Both distributions, `scene-verify-contract` 
 release copies the version's entry. A contract change (the verdict shape or the validator's
 rules) has a line here and a record in `docs/adr/` (`AGENTS.md`, binding rule 2).
 
-## 0.4.2 (unreleased)
+## 0.4.2
 
 - **Engine:** `interpenetration` measures penetration depth part against part. Each collision
   prim is its own collider in PhysX. Before this change, an object's parts were concatenated
@@ -22,6 +22,10 @@ rules) has a line here and a record in `docs/adr/` (`AGENTS.md`, binding rule 2)
   `boundingCube` or `boundingSphere` approximation, not as its raw mesh. SceneForge exports one
   `Collider/Hull_NNNN` prim per glTF mesh with `convexHull`, so a prim baking four table legs
   together collides, and now measures, as one hull.
+- **Engine:** because a collider prim is measured as its `convexHull`, `visual_collision_agreement`
+  now reads a concave part's hull bulge as phantom: a part whose hull reaches more than 1.5 cm
+  beyond its visual surface fails where 0.4.1 passed it. An exporter that splits concave parts
+  into convex pieces passes.
 - Both changes were found on SceneForge's `friend-room-stray` scene of 2026-12-02. Its six
   failing pairs of movable objects, deepest 0.91 m, measure under the 3 mm threshold with both
   fixes. No contract change; the engine pins `scene-verify-contract==0.4.2`.
