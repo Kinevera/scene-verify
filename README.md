@@ -36,8 +36,8 @@ The overall verdict is the worst result of any check.
 
 ## Status
 
-Version **0.4.0** is tagged; **0.4.1**, which bounds the memory of the mesh-distance query, is
-built and not yet tagged. Since 0.4.0 every verdict must carry `usd_sha256`, the SHA-256 of
+Version **0.4.1**, which bounds the memory of the mesh-distance query, is tagged; **0.4.2**,
+which measures interpenetration part against part, is built and not yet tagged. Since 0.4.0 every verdict must carry `usd_sha256`, the SHA-256 of
 the exact file the verifier opened (`CHANGELOG.md`).
 
 Built for Isaac Sim 5.1. On 2026-11-08 it also ran on Isaac Sim 6.2.0, in NVIDIA's NGC
@@ -116,4 +116,5 @@ make test                     # pytest; no GPU or Isaac Sim needed
 
 ## License
 
-No license has been chosen yet. Until one is added, all rights are reserved.
+Copyright 2026 Kinevera Robotics Ltd. Licensed under the [Apache License, Version 2.0](LICENSE).
+Both distributions, `scene-verify-contract` and `scene-verify`, ship the same licence.
